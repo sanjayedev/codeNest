@@ -1,4 +1,13 @@
+const fs = require('fs');
+const fsp = require('fs/promises');
 const path = require('path');
+const {
+    buildDependencyGraph,
+    computeQualityGates,
+    detectCodeClones,
+    scanSecuritySignals,
+    scoreToGrade
+} = require('./deepAnalyzer');
 
 const SOURCE_EXTENSIONS = new Set([
     '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.py', '.go', '.rs', '.java',
@@ -17,7 +26,8 @@ const FRAMEWORK_SIGNALS = {
     '@nestjs/core': 'NestJS', vue: 'Vue', nuxt: 'Nuxt', svelte: 'Svelte',
     '@sveltejs/kit': 'SvelteKit', angular: 'Angular', django: 'Django', flask: 'Flask',
     tailwindcss: 'Tailwind CSS', prisma: 'Prisma', mongoose: 'Mongoose', pg: 'PostgreSQL',
-    mysql2: 'MySQL', redis: 'Redis', '@supabase/supabase-js': 'Supabase'
+    mysql2: 'MySQL', redis: 'Redis', '@supabase/supabase-js': 'Supabase',
+    'socket.io': 'Socket.IO', helmet: 'Helmet', 'framer-motion': 'Framer Motion'
 };
 
 // GitHub's own rules: owners are alphanumeric with single hyphens (max 39);
@@ -45,23 +55,35 @@ function parseRepository(input) {
 const GITHUB_API = 'https://api.github.com';
 const REQUEST_TIMEOUT_MS = Number(process.env.GITHUB_TIMEOUT_MS) || 15000;
 const MAX_BLOB_BYTES = 256 * 1024;
+const CACHE_TTL_MS = Number(process.env.ANALYSIS_CACHE_TTL_MS) || 10 * 60 * 1000;
+const CACHE_MAX_ENTRIES = Number(process.env.ANALYSIS_CACHE_MAX) || 100;
+
+const analysisCache = new Map();
+const inflightRequests = new Map();
+
+function pruneCache() {
+    const cutoff = Date.now() - CACHE_TTL_MS;
+    for (const [key, entry] of analysisCache) {
+        if (entry.storedAt < cutoff) analysisCache.delete(key);
+    }
+    while (analysisCache.size > CACHE_MAX_ENTRIES) {
+        analysisCache.delete(analysisCache.keys().next().value);
+    }
+}
 
 async function githubRequest(url, token) {
-    // Defence in depth: parseRepository already rejects traversal, but a bug
-    // anywhere upstream must not be able to redirect an authenticated request.
     const target = new URL(url);
     if (target.origin !== GITHUB_API) {
         throw new Error('Refusing to send an authenticated request off github.com.');
     }
 
-    // Without a timeout a stalled connection pins the job forever.
     const response = await fetch(target, {
         redirect: 'error',
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         headers: {
             Accept: 'application/vnd.github+json',
             'X-GitHub-Api-Version': '2022-11-28',
-            'User-Agent': 'project-twin-analyzer',
+            'User-Agent': 'codenest-project-twin/2.0',
             ...(token ? { Authorization: `Bearer ${token}` } : {})
         }
     }).catch((err) => {
@@ -70,7 +92,6 @@ async function githubRequest(url, token) {
     });
 
     if (!response.ok) {
-        // Rate limiting is the failure people actually hit; say so plainly.
         if (response.status === 403 && response.headers.get('x-ratelimit-remaining') === '0') {
             throw new Error('GitHub API rate limit reached. Try again shortly or configure GITHUB_TOKEN.');
         }
@@ -100,20 +121,22 @@ function classifyFiles(entries) {
     return { files, sourceFiles, components, pages, apiFiles, models };
 }
 
-function selectEvidenceFiles(files) {
+function selectEvidenceFiles(files, maxFiles = 40) {
     const priority = [
         /(^|\/)package\.json$/i, /requirements\.txt$/i, /pyproject\.toml$/i,
         /schema\.prisma$/i, /dockerfile$/i, /vercel\.json$/i, /render\.yaml$/i,
         /(^|\/)readme/i, /\.env\.example$/i, /(^|\/)(routes?|api|models?|schemas?)\//i,
-        /(^|\/)(auth|config|services?)\//i, /(vite|next|webpack|tailwind)\.config/i
+        /(^|\/)(auth|middleware|config|services?|utils?)\//i, /(vite|next|webpack|tailwind)\.config/i,
+        /(^|\/)(app|server|index|main)\.(js|jsx|ts|tsx|mjs|py|go)$/i,
+        /\.(js|jsx|ts|tsx|py|go)$/i
     ];
 
     return files
-        .filter((file) => file.size < 120000)
+        .filter((file) => (file.size || 0) < 120000 && !/(^|\/)(node_modules|dist|build|coverage|\.git)\//i.test(file.path))
         .map((file) => ({ file, rank: priority.findIndex((rule) => rule.test(file.path)) }))
         .filter(({ rank }) => rank !== -1)
-        .sort((a, b) => a.rank - b.rank || a.file.size - b.file.size)
-        .slice(0, 32)
+        .sort((a, b) => a.rank - b.rank || (a.file.size || 0) - (b.file.size || 0))
+        .slice(0, maxFiles)
         .map(({ file }) => file);
 }
 
@@ -123,8 +146,6 @@ async function fetchEvidence(owner, repo, files, token) {
     const workers = Array.from({ length: 6 }, async () => {
         while (cursor < files.length) {
             const file = files[cursor++];
-            // A single generated or vendored file can be tens of megabytes;
-            // reading them all into one object is how this runs out of memory.
             if (file.size && file.size > MAX_BLOB_BYTES) continue;
 
             const blob = await githubRequest(`${GITHUB_API}/repos/${owner}/${repo}/git/blobs/${file.sha}`, token);
@@ -168,6 +189,7 @@ function extractApiRoutes(evidence, apiFiles) {
     for (const file of apiFiles) {
         const content = evidence[file.path];
         if (!content) continue;
+        routePattern.lastIndex = 0;
         let match;
         while ((match = routePattern.exec(content)) && routes.length < 80) {
             routes.push({ method: match[1].toUpperCase(), path: match[2], file: file.path });
@@ -185,6 +207,7 @@ function extractEnvironment(evidence) {
     ];
     for (const [filePath, content] of Object.entries(evidence)) {
         for (const pattern of patterns) {
+            pattern.lastIndex = 0;
             let match;
             while ((match = pattern.exec(content))) found.set(match[1], filePath);
         }
@@ -197,9 +220,10 @@ function inferFeatures(files, dependencies) {
     const signals = [
         ['Authentication', /auth|passport|next-auth|clerk|jwt/],
         ['Project management', /projects?|workspace/],
+        ['Real-time collaboration', /socket\.io|websocket|collab|presence/],
         ['Payments', /stripe|payments?|checkout/],
         ['File uploads', /upload|multer|storage|s3/],
-        ['AI assistance', /openai|anthropic|ai-sdk|chat|assistant/],
+        ['AI assistance', /openai|anthropic|ai-sdk|@google\/genai|chat|assistant/],
         ['Analytics', /analytics|insights|metrics/],
         ['Email', /resend|sendgrid|nodemailer|email/],
         ['Deployment', /vercel|deploy|docker|render\.yaml/],
@@ -208,7 +232,7 @@ function inferFeatures(files, dependencies) {
     return signals.filter(([, matcher]) => matcher.test(corpus)).map(([name]) => name);
 }
 
-function buildReadiness({ files, packages, dependencies, environments, frameworks }) {
+function buildReadiness({ files, packages, environments, frameworks, security = null, dependencyGraph = null }) {
     const paths = files.map((file) => file.path.toLowerCase());
     const scripts = Object.assign({}, ...packages.map(({ manifest }) => manifest.scripts || {}));
     const checks = [
@@ -232,16 +256,38 @@ function buildReadiness({ files, packages, dependencies, environments, framework
         risk: check.severity === 'critical' ? 'Release blocked' : check.severity === 'high' ? 'Likely release failure' : 'Reduced confidence',
         confidence: 96
     }));
-    return { score, checks, findings };
+
+    const qualityGates = computeQualityGates(checks, security, dependencyGraph);
+    return {
+        score,
+        grade: scoreToGrade(score),
+        qualityGates,
+        checks,
+        findings
+    };
 }
 
-function buildRecommendations({ dependencies, frameworks, readiness }) {
+function buildRecommendations({ dependencies, frameworks, readiness, security = null, dependencyGraph = null }) {
     const recommendations = [];
     const stackStr = frameworks.slice(0, 2).join(' + ') || 'repository';
 
-    // 1. Security Category
+    // 1. Security Category (prioritize real static security scan findings!)
+    const topSecScan = security?.findings?.[0];
     const secFinding = readiness.findings.find(f => f.id === 'env' || f.id === 'gitignore');
-    if (secFinding) {
+    if (topSecScan) {
+        recommendations.push({
+            category: 'Security',
+            title: topSecScan.title,
+            current: `${topSecScan.ruleId} (${topSecScan.cwe}) detected at ${topSecScan.file}:${topSecScan.line}`,
+            recommended: topSecScan.fix,
+            why: topSecScan.why,
+            benefit: `Eliminates ${topSecScan.severity.toUpperCase()} static security finding (${topSecScan.cwe})`,
+            compatibility: `Fits ${stackStr}`,
+            migrationRisk: topSecScan.severity === 'critical' ? 'High' : 'Low',
+            migrationPlan: [`Inspect ${topSecScan.file}:${topSecScan.line}`, topSecScan.fix, 'Re-run CodeNest security scan & SARIF export'],
+            evidence: `${topSecScan.file}:${topSecScan.line}`
+        });
+    } else if (secFinding) {
         recommendations.push({
             category: 'Security',
             title: secFinding.solution.replace(/\.$/, ''),
@@ -257,15 +303,15 @@ function buildRecommendations({ dependencies, frameworks, readiness }) {
     } else {
         recommendations.push({
             category: 'Security',
-            title: 'Enforce Environment Secret Guards',
-            current: 'Environment variables detected without automated secret scanning',
-            recommended: 'Add Git secret scanner hook and rotate production keys',
-            why: 'Undocumented or unrotated secrets risk credential leaks in public or team repos.',
-            benefit: 'Zero accidental key leaks in git history',
+            title: 'Enforce Automated SARIF Code Scanning in CI',
+            current: 'No critical static security findings in indexed source',
+            recommended: 'Upload CodeNest SARIF 2.1.0 report to GitHub Code Scanning on every PR',
+            why: 'Continuous automated gating prevents regressions and secret leaks before merge.',
+            benefit: 'Automated security regressions caught in pull requests',
             compatibility: `Compatible with ${stackStr}`,
             migrationRisk: 'Low',
-            migrationPlan: ['Install pre-commit secret hook', 'Rotate API credentials', 'Verify key isolation'],
-            evidence: '.env.example'
+            migrationPlan: ['Add CodeNest audit step in GitHub Actions', 'Upload SARIF artifact', 'Enable PR branch protection'],
+            evidence: '.github/workflows'
         });
     }
 
@@ -287,21 +333,35 @@ function buildRecommendations({ dependencies, frameworks, readiness }) {
     } else {
         recommendations.push({
             category: 'Dependencies',
-            title: 'Pin Exact Dependency Lockfile',
-            current: 'Dependencies configured via package.json',
-            recommended: 'Enforce npm ci / frozen-lockfile checks in automated CI pipeline',
-            why: 'Unpinned dependency installs may pull breaking minor version bumps during builds.',
+            title: 'Pin Exact Dependency Lockfile & Audit Advisories',
+            current: `${dependencies.length} dependencies configured via manifests`,
+            recommended: 'Enforce npm ci and npm audit --omit=dev --audit-level=high in CI',
+            why: 'Unpinned dependency trees and stale lockfiles pull vulnerable transitive packages.',
             benefit: '100% reproducible deployment builds',
             compatibility: `Fits ${stackStr} setup`,
             migrationRisk: 'Low',
-            migrationPlan: ['Lock package versions', 'Verify npm ci build locally', 'Add lock check to CI'],
+            migrationPlan: ['Lock package versions', 'Run npm audit fix carefully', 'Verify clean npm ci build'],
             evidence: 'package.json'
         });
     }
 
-    // 3. Code Category
+    // 3. Code / Architecture Category (highlight real circular dependencies!)
+    const firstCycle = dependencyGraph?.cycles?.[0];
     const codeFinding = readiness.findings.find(f => f.id === 'tests' || f.id === 'lint' || f.id === 'build');
-    if (codeFinding) {
+    if (firstCycle) {
+        recommendations.push({
+            category: 'Code',
+            title: 'Break Circular Module Dependency',
+            current: `Cycle detected: ${firstCycle.join(' → ')}`,
+            recommended: 'Extract shared types/helpers into a leaf module imported by both sides',
+            why: 'Circular imports cause undefined initialization bugs and tight coupling.',
+            benefit: 'Cleaner module boundaries and smaller blast radius',
+            compatibility: `Fits ${stackStr}`,
+            migrationRisk: 'Medium',
+            migrationPlan: ['Identify shared contract in cycle', 'Extract leaf helper module', 'Verify zero cycles in Dependency Graph'],
+            evidence: firstCycle[0]
+        });
+    } else if (codeFinding) {
         recommendations.push({
             category: 'Code',
             title: codeFinding.solution.replace(/\.$/, ''),
@@ -315,17 +375,18 @@ function buildRecommendations({ dependencies, frameworks, readiness }) {
             evidence: codeFinding.file || 'package.json'
         });
     } else {
+        const hotspot = dependencyGraph?.hotspots?.[0];
         recommendations.push({
             category: 'Code',
-            title: 'Add Automated Component Test Suite',
-            current: 'Codebase relies primarily on manual testing',
-            recommended: 'Configure automated unit & integration test coverage for critical paths',
-            why: 'Manual regression verification delays releases and misses subtle API breaks.',
-            benefit: 'Faster release cycles with automated regression signals',
+            title: hotspot ? `Add Focused Regression Tests for ${path.basename(hotspot.file)}` : 'Expand Integration Test Coverage',
+            current: hotspot ? `${hotspot.file} has a blast radius of ${hotspot.blastRadiusCount} module(s)` : 'Core checks passing',
+            recommended: 'Target automated tests at highest fan-in / blast-radius modules first',
+            why: 'High blast-radius modules amplify the cost of any single regression.',
+            benefit: 'Maximum risk reduction per test written',
             compatibility: `Fits ${stackStr}`,
             migrationRisk: 'Low',
-            migrationPlan: ['Add test runner', 'Add test scripts', 'Run test checks in CI'],
-            evidence: 'package.json'
+            migrationPlan: ['Prioritize top hotspot modules', 'Add contract/unit tests', 'Track coverage in CI'],
+            evidence: hotspot?.file || 'package.json'
         });
     }
 
@@ -335,13 +396,13 @@ function buildRecommendations({ dependencies, frameworks, readiness }) {
         recommendations.push({
             category: 'AI Models',
             title: 'Upgrade to Grounded Structured AI Output',
-            current: 'AI integration uses raw prompt completions',
-            recommended: 'Adopt structured JSON schema output & evidence context injection',
+            current: 'AI integration detected in manifests',
+            recommended: 'Adopt strict JSON schema output & citation-grounded evidence injection',
             why: 'Unstructured LLM responses can introduce schema hallucinations or format errors.',
-            benefit: 'Deterministic JSON parsing with 0 schema failure rate',
+            benefit: 'Deterministic JSON parsing with verifiable file citations',
             compatibility: `Native fit for ${stackStr} AI provider`,
             migrationRisk: 'Low',
-            migrationPlan: ['Define response JSON schema', 'Pass schema to AI client', 'Add response schema validator'],
+            migrationPlan: ['Define response JSON schema', 'Pass schema to AI client', 'Validate citations against indexed tree'],
             evidence: 'package.json'
         });
     } else {
@@ -349,12 +410,12 @@ function buildRecommendations({ dependencies, frameworks, readiness }) {
             category: 'AI Models',
             title: 'Integrate Evidence-Grounded AI Project Twin',
             current: 'No AI SDK detected in dependencies',
-            recommended: 'Connect Project Twin evidence context builder to query API routes & readiness findings',
-            why: 'Developers need instant repository Q&A grounded in evidence without reading every file.',
-            benefit: 'Instant, evidence-backed answers for developers and onboarding teammates',
+            recommended: 'Connect deterministic static evidence index to Ask AI with VERIFIED/INFERRED/UNKNOWN labels',
+            why: 'Developers need instant repository Q&A grounded in verified code rather than guesses.',
+            benefit: 'Zero-hallucination onboarding & architecture Q&A',
             compatibility: `Fits ${stackStr}`,
             migrationRisk: 'Low',
-            migrationPlan: ['Add Project Twin context builder', 'Wire evidence index', 'Expose Ask AI endpoint'],
+            migrationPlan: ['Build evidence index', 'Classify claims by proof source', 'Expose grounded Ask endpoint'],
             evidence: 'package.json'
         });
     }
@@ -364,42 +425,42 @@ function buildRecommendations({ dependencies, frameworks, readiness }) {
     if (hasUI) {
         recommendations.push({
             category: 'UI/Design',
-            title: 'Adopt Modern Responsive Design Tokens',
-            current: 'UI components use mixed custom styles & inline values',
-            recommended: 'Standardize design tokens using CSS variables & accessible component primitives',
-            why: 'Inconsistent spacing and hardcoded colors reduce design quality and accessibility.',
-            benefit: 'Consistent dark mode design system & clean accessibility contrast',
+            title: 'Adopt Accessible Design Tokens & Error Boundaries',
+            current: 'UI framework detected across frontend modules',
+            recommended: 'Standardize CSS custom properties, dark/light contrast, and React Error Boundaries',
+            why: 'Consistent tokens and fault isolation prevent blank screens and improve accessibility.',
+            benefit: 'Resilient UI with consistent contrast across themes',
             compatibility: `Native fit for ${frameworks.find(f => ['React', 'Next.js', 'Vue', 'Tailwind CSS'].includes(f)) || 'UI'}`,
             migrationRisk: 'Low',
-            migrationPlan: ['Define design tokens in root CSS', 'Refactor hardcoded values', 'Verify dark mode contrast'],
+            migrationPlan: ['Define root CSS tokens', 'Wrap workspace routes in ErrorBoundary', 'Verify keyboard focus states'],
             evidence: 'package.json'
         });
     } else {
         recommendations.push({
             category: 'UI/Design',
-            title: 'Implement Clean Component Architecture',
-            current: 'UI layout uses monolithic page components',
-            recommended: 'Refactor layout into decoupled visual components with prop validation',
-            why: 'Monolithic page files hinder reusability and complicate UI updates.',
-            benefit: 'Decoupled, reusable component library',
+            title: 'Standardize API Error Contracts & OpenAPI Spec',
+            current: 'Backend/library repository without frontend UI detected',
+            recommended: 'Publish structured JSON error envelopes and machine-readable OpenAPI schema',
+            why: 'Consistent error shapes reduce consumer integration bugs.',
+            benefit: 'Self-documenting developer experience',
             compatibility: `Fits ${stackStr}`,
             migrationRisk: 'Low',
-            migrationPlan: ['Extract reusable UI primitives', 'Standardize component props', 'Verify rendering'],
-            evidence: 'src/components'
+            migrationPlan: ['Define error envelope', 'Add request correlation IDs', 'Generate OpenAPI spec'],
+            evidence: 'package.json'
         });
     }
 
     // 6. Performance Category
     recommendations.push({
         category: 'Performance',
-        title: 'Optimize Asset Bundling & Dynamic Splitting',
-        current: 'Monolithic single bundle output without code splitting',
-        recommended: 'Configure vendor chunk splitting & dynamic import boundaries for heavy modules',
-        why: 'Large initial bundle sizes slow down initial page load times on slower networks.',
-        benefit: 'Faster Largest Contentful Paint (LCP) and reduced payload size',
+        title: 'Add Response Caching & Route Code Splitting',
+        current: 'Static analysis checked manifest and runtime architecture',
+        recommended: 'Cache expensive upstream fetches with TTL deduplication and split heavy frontend routes',
+        why: 'Repeated uncached API calls hit rate limits and inflate p95 latency.',
+        benefit: 'Lower latency, resilient rate-limit posture, faster LCP',
         compatibility: `Fits ${stackStr}`,
         migrationRisk: 'Low',
-        migrationPlan: ['Configure bundler splitChunks / manualChunks', 'Add lazy loading for modals', 'Verify bundle size'],
+        migrationPlan: ['Add bounded TTL cache + single-flight dedupe', 'Lazy-load heavy editor bundles', 'Measure build chunk sizes'],
         evidence: 'package.json'
     });
 
@@ -408,27 +469,29 @@ function buildRecommendations({ dependencies, frameworks, readiness }) {
 
 function architectureFrom(frameworks, dependencies) {
     const nodes = [];
-    if (frameworks.some((item) => ['React', 'Next.js', 'Vue', 'Nuxt', 'Svelte', 'SvelteKit', 'Angular'].includes(item))) nodes.push({ id: 'client', label: frameworks.find((item) => ['Next.js', 'React', 'Nuxt', 'Vue', 'SvelteKit', 'Svelte', 'Angular'].includes(item)), type: 'interface' });
-    if (frameworks.some((item) => ['Express', 'Fastify', 'NestJS', 'Django', 'Flask'].includes(item))) nodes.push({ id: 'api', label: frameworks.find((item) => ['Express', 'Fastify', 'NestJS', 'Django', 'Flask'].includes(item)), type: 'service' });
+    if (frameworks.some((item) => ['React', 'Next.js', 'Vue', 'Nuxt', 'Svelte', 'SvelteKit', 'Angular'].includes(item))) {
+        nodes.push({ id: 'client', label: frameworks.find((item) => ['Next.js', 'React', 'Nuxt', 'Vue', 'SvelteKit', 'Svelte', 'Angular'].includes(item)), type: 'interface' });
+    }
+    if (frameworks.some((item) => ['Express', 'Fastify', 'NestJS', 'Django', 'Flask'].includes(item))) {
+        nodes.push({ id: 'api', label: frameworks.find((item) => ['Express', 'Fastify', 'NestJS', 'Django', 'Flask'].includes(item)), type: 'service' });
+    }
     const database = frameworks.find((item) => ['PostgreSQL', 'MySQL', 'Prisma', 'Mongoose', 'Supabase'].includes(item));
     if (database) nodes.push({ id: 'data', label: database, type: 'data' });
-    if (dependencies.some((item) => /openai|anthropic|ai/.test(item))) nodes.push({ id: 'ai', label: 'AI provider', type: 'external' });
+    if (dependencies.some((item) => /openai|anthropic|@google\/genai/.test(item))) {
+        nodes.push({ id: 'ai', label: 'AI provider', type: 'external' });
+    }
     return {
         nodes,
-        edges: nodes.slice(1).map((node, index) => ({ from: nodes[index].id, to: node.id, label: index === 0 ? 'requests' : 'reads / writes' }))
+        edges: nodes.slice(1).map((node, index) => ({
+            from: nodes[index].id,
+            to: node.id,
+            label: index === 0 ? 'requests' : 'reads / writes'
+        }))
     };
 }
 
-async function analyzeRepository(input, options = {}) {
-    const { owner, repo } = parseRepository(input);
-    const token = options.token || process.env.GITHUB_TOKEN;
-    const metadata = await githubRequest(`${GITHUB_API}/repos/${owner}/${repo}`, token);
-    const tree = await githubRequest(`${GITHUB_API}/repos/${owner}/${repo}/git/trees/${encodeURIComponent(metadata.default_branch)}?recursive=1`, token);
-    if (tree.truncated) throw new Error('This repository is too large for the current analysis limit.');
-
-    const classified = classifyFiles(tree.tree || []);
-    const evidenceFiles = selectEvidenceFiles(classified.files);
-    const evidence = await fetchEvidence(owner, repo, evidenceFiles, token);
+function assembleTwin({ owner, repo, metadata, entries, evidence, evidenceFilePaths, source = 'github', cacheStatus = 'MISS' }) {
+    const classified = classifyFiles(entries);
     const packages = readPackageFiles(evidence);
     const dependencies = collectDependencies(packages);
     const frameworks = [...new Set(dependencies.map((name) => FRAMEWORK_SIGNALS[name]).filter(Boolean))];
@@ -437,12 +500,24 @@ async function analyzeRepository(input, options = {}) {
         if (language) acc[language] = (acc[language] || 0) + 1;
         return acc;
     }, {})).sort((a, b) => b[1] - a[1]).map(([name, files]) => ({ name, files }));
+
     const environments = extractEnvironment(evidence);
     const apiRoutes = extractApiRoutes(evidence, classified.apiFiles);
     const features = inferFeatures(classified.files, dependencies);
-    const readiness = buildReadiness({ files: classified.files, packages, dependencies, environments, frameworks });
+    const dependencyGraph = buildDependencyGraph(evidence);
+    const security = scanSecuritySignals(evidence);
+    const duplicates = detectCodeClones(evidence, { minSimilarity: 0.55 });
+    const readiness = buildReadiness({
+        files: classified.files,
+        packages,
+        dependencies,
+        environments,
+        frameworks,
+        security,
+        dependencyGraph
+    });
 
-    const twin = {
+    return {
         id: `${owner}-${repo}`.toLowerCase(),
         project: {
             name: metadata.name,
@@ -451,8 +526,8 @@ async function analyzeRepository(input, options = {}) {
             repositoryUrl: metadata.html_url,
             defaultBranch: metadata.default_branch,
             visibility: metadata.private ? 'private' : 'public',
-            stars: metadata.stargazers_count,
-            updatedAt: metadata.updated_at
+            stars: metadata.stargazers_count || 0,
+            updatedAt: metadata.updated_at || new Date().toISOString()
         },
         summary: {
             files: classified.files.length,
@@ -473,19 +548,169 @@ async function analyzeRepository(input, options = {}) {
         environment: environments,
         features,
         architecture: architectureFrom(frameworks, dependencies),
+        dependencyGraph,
+        security,
+        duplicates,
         readiness,
-        recommendations: buildRecommendations({ dependencies, frameworks, readiness }),
-        evidence: evidenceFiles.map((file) => file.path),
+        recommendations: buildRecommendations({ dependencies, frameworks, readiness, security, dependencyGraph }),
+        evidence: evidenceFilePaths,
+        analysisMeta: {
+            engine: 'project-twin-v2',
+            source,
+            cache: cacheStatus,
+            filesInspected: evidenceFilePaths.length,
+            securityFindings: security.totalFindings,
+            cyclesDetected: dependencyGraph.stats.cycleCount,
+            duplicatesDetected: duplicates.length
+        },
         generatedAt: new Date().toISOString()
     };
-    return twin;
+}
+
+async function analyzeRepository(input, options = {}) {
+    const { owner, repo } = parseRepository(input);
+    const cacheKey = `${owner}/${repo}`.toLowerCase();
+    const bypassCache = Boolean(options.bypassCache || options.token);
+
+    if (!bypassCache) {
+        pruneCache();
+        const cached = analysisCache.get(cacheKey);
+        if (cached) {
+            return {
+                ...cached.twin,
+                analysisMeta: { ...cached.twin.analysisMeta, cache: 'HIT' }
+            };
+        }
+        if (inflightRequests.has(cacheKey)) {
+            return inflightRequests.get(cacheKey);
+        }
+    }
+
+    const work = (async () => {
+        const token = options.token || process.env.GITHUB_TOKEN;
+        const metadata = await githubRequest(`${GITHUB_API}/repos/${owner}/${repo}`, token);
+        const tree = await githubRequest(`${GITHUB_API}/repos/${owner}/${repo}/git/trees/${encodeURIComponent(metadata.default_branch)}?recursive=1`, token);
+        if (tree.truncated) throw new Error('This repository is too large for the current analysis limit.');
+
+        const classified = classifyFiles(tree.tree || []);
+        const evidenceFiles = selectEvidenceFiles(classified.files);
+        const evidence = await fetchEvidence(owner, repo, evidenceFiles, token);
+
+        const twin = assembleTwin({
+            owner,
+            repo,
+            metadata,
+            entries: tree.tree || [],
+            evidence,
+            evidenceFilePaths: evidenceFiles.map((file) => file.path),
+            source: 'github',
+            cacheStatus: 'MISS'
+        });
+
+        if (!bypassCache) {
+            analysisCache.set(cacheKey, { twin, storedAt: Date.now() });
+            pruneCache();
+        }
+        return twin;
+    })();
+
+    if (!bypassCache) inflightRequests.set(cacheKey, work);
+    try {
+        return await work;
+    } finally {
+        if (!bypassCache) inflightRequests.delete(cacheKey);
+    }
+}
+
+const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', 'coverage', '.next', '.cache']);
+
+/**
+ * Analyzes a local repository directory on disk using the exact same deterministic
+ * Project Twin v2 pipeline. Powers the CLI audit tool and self-audit tests.
+ */
+async function analyzeLocalDirectory(rootDir, options = {}) {
+    const absRoot = path.resolve(rootDir);
+    const entries = [];
+
+    async function walk(dir) {
+        const dirEntries = await fsp.readdir(dir, { withFileTypes: true });
+        for (const dirent of dirEntries) {
+            if (SKIP_DIRS.has(dirent.name)) continue;
+            const fullPath = path.join(dir, dirent.name);
+            const relPath = path.relative(absRoot, fullPath).split(path.sep).join('/');
+            if (dirent.isDirectory()) {
+                await walk(fullPath);
+            } else if (dirent.isFile()) {
+                const stat = await fsp.stat(fullPath);
+                entries.push({ type: 'blob', path: relPath, size: stat.size });
+            }
+        }
+    }
+
+    await walk(absRoot);
+    const classified = classifyFiles(entries);
+    const evidenceFiles = selectEvidenceFiles(classified.files, options.maxFiles || 80);
+    const evidence = {};
+
+    for (const file of evidenceFiles) {
+        if (file.size > MAX_BLOB_BYTES) continue;
+        try {
+            const content = await fsp.readFile(path.join(absRoot, file.path), 'utf8');
+            evidence[file.path] = content.slice(0, MAX_BLOB_BYTES);
+        } catch {
+            // Skip unreadable binary files.
+        }
+    }
+
+    const repoName = path.basename(absRoot);
+    const owner = options.owner || 'local';
+    const rootPkgPath = path.join(absRoot, 'package.json');
+    let pkgDesc = 'Local repository analysis by CodeNest Project Twin.';
+    if (fs.existsSync(rootPkgPath)) {
+        try {
+            const parsed = JSON.parse(fs.readFileSync(rootPkgPath, 'utf8'));
+            if (parsed.description) pkgDesc = parsed.description;
+        } catch { /* ignore */ }
+    }
+
+    return assembleTwin({
+        owner,
+        repo: repoName,
+        metadata: {
+            name: repoName,
+            full_name: `${owner}/${repoName}`,
+            description: pkgDesc,
+            html_url: options.repositoryUrl || `https://github.com/${owner}/${repoName}`,
+            default_branch: options.branch || 'main',
+            private: false,
+            stargazers_count: 0,
+            updated_at: new Date().toISOString()
+        },
+        entries,
+        evidence,
+        evidenceFilePaths: Object.keys(evidence),
+        source: 'local-fs',
+        cacheStatus: 'BYPASS'
+    });
+}
+
+function getCacheStats() {
+    pruneCache();
+    return {
+        entries: analysisCache.size,
+        maxEntries: CACHE_MAX_ENTRIES,
+        inflight: inflightRequests.size,
+        ttlMs: CACHE_TTL_MS
+    };
 }
 
 module.exports = {
+    analyzeLocalDirectory,
     analyzeRepository,
     buildReadiness,
     buildRecommendations,
     classifyFiles,
     extractEnvironment,
+    getCacheStats,
     parseRepository
 };

@@ -23,7 +23,7 @@ function generatePublicShowcase({ repositoryTwin = null, deploymentUrl = '' }) {
     title: proj.name || 'Project Showcase',
     tagline: `An AI-analyzed ${stackTagline} platform`,
     description: proj.description || 'Continuous software project intelligence and live release deployment.',
-    repositoryUrl: proj.repositoryUrl || 'https://github.com/sanjaycoder48/codeNest',
+    repositoryUrl: proj.repositoryUrl || 'https://github.com/sanjayedev/codeNest',
     liveUrl: liveDeploymentUrl,
     stars: proj.stars || 0,
     defaultBranch: proj.defaultBranch || 'main',

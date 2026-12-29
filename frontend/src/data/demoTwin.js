@@ -54,12 +54,12 @@ export const campusCareTwin = {
 };
 
 export const codeNestTwin = {
-  id: "sanjaycoder48-codenest",
+  id: "sanjayedev-codenest",
   project: {
     name: "codeNest",
-    fullName: "sanjaycoder48/codeNest",
+    fullName: "sanjayedev/codeNest",
     description: "Project Twin transforms GitHub repositories into evidence-grounded models with architecture visualization and readiness scoring.",
-    repositoryUrl: "https://github.com/sanjaycoder48/codeNest",
+    repositoryUrl: "https://github.com/sanjayedev/codeNest",
     defaultBranch: "main",
     visibility: "public",
     stars: 38,

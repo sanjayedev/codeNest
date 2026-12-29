@@ -1,8 +1,12 @@
-const { describe, it, before } = require('node:test');
+const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const supertest = require('supertest');
 const mongoose = require('mongoose');
 const { MongoMemoryServer } = require('mongodb-memory-server');
+
+process.env.NODE_ENV = 'test';
+process.env.JWT_SECRET = 'e2e-lifecycle-test-secret';
+
 const app = require('../app');
 
 let mongod;
@@ -17,6 +21,13 @@ describe('Full Lifecycle End-to-End Integration Suite', () => {
     if (mongoose.connection.readyState !== 1) {
       mongod = await MongoMemoryServer.create();
       await mongoose.connect(mongod.getUri());
+    }
+  });
+
+  after(async () => {
+    if (mongod) {
+      await mongoose.disconnect();
+      await mongod.stop();
     }
   });
 

@@ -69,7 +69,7 @@ export function ChangeSummaryCard({ change, onDiscuss, onApprove }) {
         </div>
 
         <a
-          href={`https://github.com/${change.repo || 'sanjaycoder48/codeNest'}/commit/${change.commitHash || 'main'}`}
+          href={`https://github.com/${change.repo || 'sanjayedev/codeNest'}/commit/${change.commitHash || 'main'}`}
           target="_blank"
           rel="noopener noreferrer"
           style={{ color: '#8b949e', fontSize: '0.72rem', textDecoration: 'none', display: 'flex', alignItems: 'center', gap: '4px' }}

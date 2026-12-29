@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const express = require('express');
 const router = express.Router();
 const bcrypt = require('bcryptjs');
@@ -23,8 +24,31 @@ const authLimiter = rateLimit({
     message: { message: 'Too many attempts. Try again in 15 minutes.' }
 });
 
-const signToken = (user) =>
-    jwt.sign({ id: user._id.toString() }, process.env.JWT_SECRET, {
+// Bounded short-lived CSRF state tokens for GitHub OAuth.
+const STATE_TTL_MS = 10 * 60 * 1000;
+const oauthStates = new Map();
+
+function pruneOAuthStates() {
+    const cutoff = Date.now() - STATE_TTL_MS;
+    for (const [key, createdAt] of oauthStates) {
+        if (createdAt < cutoff) oauthStates.delete(key);
+    }
+    while (oauthStates.size > 500) {
+        oauthStates.delete(oauthStates.keys().next().value);
+    }
+}
+
+const getJwtSecret = () => {
+    if (!process.env.JWT_SECRET) {
+        const err = new Error('Server signing secret is not configured.');
+        err.status = 503;
+        throw err;
+    }
+    return process.env.JWT_SECRET;
+};
+
+const signToken = (userId) =>
+    jwt.sign({ id: String(userId) }, getJwtSecret(), {
         algorithm: 'HS256',
         expiresIn: '1d'
     });
@@ -36,9 +60,12 @@ const publicUser = (user) => ({
     role: user.role
 });
 
+const isGitHubOAuthConfigured = () =>
+    Boolean(process.env.GITHUB_CLIENT_ID && process.env.GITHUB_CLIENT_SECRET);
+
 // Register
 router.post('/register', authLimiter, async (req, res, next) => {
-    const { name, email, password } = req.body;
+    const { name, email, password } = req.body || {};
 
     if (!isCredential(name) || !isCredential(email) || !isCredential(password)) {
         return res.status(400).json({ message: 'Name, email and password are required.' });
@@ -58,10 +85,8 @@ router.post('/register', authLimiter, async (req, res, next) => {
         const hashed = await bcrypt.hash(password, await bcrypt.genSalt(10));
         const user = await User.create({ name, email: normalisedEmail, password: hashed });
 
-        // Log the user straight in — no reason to make them retype what they just entered.
-        res.status(201).json({ token: signToken(user), user: publicUser(user) });
+        res.status(201).json({ token: signToken(user._id), user: publicUser(user) });
     } catch (err) {
-        // The unique index is the real guarantee; the check above only races.
         if (err.code === 11000) return res.status(400).json({ message: 'User already exists' });
         next(err);
     }
@@ -69,7 +94,7 @@ router.post('/register', authLimiter, async (req, res, next) => {
 
 // Login
 router.post('/login', authLimiter, async (req, res, next) => {
-    const { email, password } = req.body;
+    const { email, password } = req.body || {};
 
     if (!isCredential(email) || !isCredential(password)) {
         return res.status(400).json({ message: 'Invalid credentials' });
@@ -77,12 +102,10 @@ router.post('/login', authLimiter, async (req, res, next) => {
 
     try {
         const user = await User.findOne({ email: email.toLowerCase().trim() });
-
-        // Always spend the hashing cost, so both branches take the same time.
         const isMatch = await bcrypt.compare(password, user ? user.password : DUMMY_HASH);
         if (!user || !isMatch) return res.status(400).json({ message: 'Invalid credentials' });
 
-        res.json({ token: signToken(user), user: publicUser(user) });
+        res.json({ token: signToken(user._id), user: publicUser(user) });
     } catch (err) {
         next(err);
     }
@@ -99,86 +122,112 @@ router.get('/me', require('../middleware/auth'), async (req, res, next) => {
     }
 });
 
-// GitHub OAuth Authorization URL
-router.get('/github/url', (req, res) => {
-    const clientId = process.env.GITHUB_CLIENT_ID || 'demo_github_client_id';
+// GitHub OAuth Authorization URL (with CSRF state token)
+router.get('/github/url', authLimiter, (req, res) => {
+    if (!isGitHubOAuthConfigured()) {
+        return res.status(503).json({
+            configured: false,
+            message: 'GitHub OAuth is not configured on this server. Set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET.'
+        });
+    }
+
+    pruneOAuthStates();
+    const state = crypto.randomBytes(24).toString('hex');
+    oauthStates.set(state, Date.now());
+
+    const clientId = encodeURIComponent(process.env.GITHUB_CLIENT_ID);
     const redirectUri = encodeURIComponent(process.env.GITHUB_REDIRECT_URI || 'http://localhost:5173/auth/callback');
-    const scope = encodeURIComponent('repo user workflow');
-    const url = `https://github.com/login/oauth/authorize?client_id=${clientId}&redirect_uri=${redirectUri}&scope=${scope}`;
-    res.json({ url });
+    const scope = encodeURIComponent('read:user user:email');
+    const url = `https://github.com/login/oauth/authorize?client_id=${clientId}&redirect_uri=${redirectUri}&scope=${scope}&state=${state}`;
+    res.json({ configured: true, url, state });
 });
 
-// GitHub OAuth Code Exchange Callback
-router.post('/github/callback', async (req, res, next) => {
-    const { code } = req.body || {};
-    if (!code) return res.status(400).json({ message: 'Authorization code is required' });
+// GitHub OAuth Code Exchange Callback (fail closed — never mint mock sessions)
+router.post('/github/callback', authLimiter, async (req, res, next) => {
+    const { code, state } = req.body || {};
+    if (!isCredential(code)) {
+        return res.status(400).json({ message: 'Authorization code is required.' });
+    }
+    if (!isGitHubOAuthConfigured()) {
+        return res.status(503).json({
+            message: 'GitHub OAuth is not configured on this server. Set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET.'
+        });
+    }
+    if (!isCredential(state)) {
+        return res.status(400).json({ message: 'OAuth state parameter is required.' });
+    }
+
+    pruneOAuthStates();
+    if (!oauthStates.has(state)) {
+        return res.status(403).json({ message: 'Invalid or expired OAuth state parameter.' });
+    }
+    oauthStates.delete(state);
 
     try {
-        const clientId = process.env.GITHUB_CLIENT_ID || 'demo_github_client_id';
-        const clientSecret = process.env.GITHUB_CLIENT_SECRET || 'demo_github_client_secret';
-
-        // Perform token exchange with GitHub OAuth
-        let accessToken = 'demo_github_access_token_' + Date.now();
-        let ghProfile = {
-            id: 583231,
-            login: 'octocat',
-            name: 'The Octocat',
-            email: 'octocat@github.com',
-            avatar_url: 'https://avatars.githubusercontent.com/u/583231?v=4'
-        };
-
-        if (process.env.GITHUB_CLIENT_ID && process.env.GITHUB_CLIENT_SECRET) {
-          const response = await fetch('https://github.com/login/oauth/access_token', {
+        const tokenRes = await fetch('https://github.com/login/oauth/access_token', {
             method: 'POST',
+            signal: AbortSignal.timeout(10000),
             headers: {
-              'Content-Type': 'application/json',
-              'Accept': 'application/json'
+                'Content-Type': 'application/json',
+                Accept: 'application/json'
             },
             body: JSON.stringify({
-              client_id: clientId,
-              client_secret: clientSecret,
-              code
+                client_id: process.env.GITHUB_CLIENT_ID,
+                client_secret: process.env.GITHUB_CLIENT_SECRET,
+                code
             })
-          });
+        });
 
-          const tokenData = await response.json();
-          if (tokenData.access_token) {
-            accessToken = tokenData.access_token;
-            const profileRes = await fetch('https://api.github.com/user', {
-              headers: {
-                Authorization: `Bearer ${accessToken}`,
-                'User-Agent': 'ProjectTwin-OAuth'
-              }
-            });
-            if (profileRes.ok) {
-              ghProfile = await profileRes.json();
-            }
-          }
+        const tokenData = await tokenRes.json().catch(() => ({}));
+        if (!tokenRes.ok || !tokenData.access_token) {
+            return res.status(401).json({ message: 'GitHub authorization failed.' });
         }
 
-        let user = null;
-        let userId = 'usr_gh_' + ghProfile.id;
+        const profileRes = await fetch('https://api.github.com/user', {
+            signal: AbortSignal.timeout(10000),
+            headers: {
+                Authorization: `Bearer ${tokenData.access_token}`,
+                'User-Agent': 'codenest-project-twin/2.0',
+                Accept: 'application/vnd.github+json'
+            }
+        });
+        if (!profileRes.ok) {
+            return res.status(502).json({ message: 'Could not load GitHub user profile.' });
+        }
+        const ghProfile = await profileRes.json();
+        const email = (ghProfile.email || `${ghProfile.login}@users.noreply.github.com`).toLowerCase();
+
+        let userId = `usr_gh_${ghProfile.id}`;
+        let role = 'developer';
 
         if (mongoose.connection.readyState === 1) {
-            user = await User.findOne({ email: (ghProfile.email || `${ghProfile.login}@github.com`).toLowerCase() });
+            let user = await User.findOne({ email });
             if (!user) {
+                const randomSecret = crypto.randomBytes(32).toString('hex');
                 user = await User.create({
                     name: ghProfile.name || ghProfile.login,
-                    email: (ghProfile.email || `${ghProfile.login}@github.com`).toLowerCase(),
-                    password: await bcrypt.hash(Date.now().toString(), 10),
-                    role: 'GitHub Developer'
+                    email,
+                    password: await bcrypt.hash(randomSecret, await bcrypt.genSalt(10)),
+                    role: 'developer'
                 });
             }
             userId = user._id.toString();
+            role = user.role;
         }
 
-        const token = jwt.sign({ id: userId }, process.env.JWT_SECRET || 'fallback_secret', { algorithm: 'HS256', expiresIn: '1d' });
-
+        const token = signToken(userId);
+        // Never leak the raw GitHub OAuth access token to the browser.
         res.json({
             status: 'success',
             token,
-            githubToken: accessToken,
-            user: { id: userId, name: ghProfile.name || ghProfile.login, email: ghProfile.email || `${ghProfile.login}@github.com`, role: 'GitHub Developer', avatar: ghProfile.avatar_url, username: ghProfile.login }
+            user: {
+                id: userId,
+                name: ghProfile.name || ghProfile.login,
+                email,
+                role,
+                avatar: ghProfile.avatar_url,
+                username: ghProfile.login
+            }
         });
     } catch (err) {
         next(err);

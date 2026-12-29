@@ -90,7 +90,7 @@ analyzer.
 
 Pushes to `main` automatically build and publish the frontend through the
 `Deploy Project Twin to GitHub Pages` workflow. The published interface is
-available at `https://sanjaycoder48.github.io/codeNest/` after GitHub Pages is
+available at `https://sanjayedev.github.io/codeNest/` after GitHub Pages is
 configured to use GitHub Actions as its source.
 
 GitHub Pages serves static files only. Live repository analysis requires the
@@ -115,7 +115,7 @@ platform at `backend/Dockerfile` and set:
 | Setting | Value |
 | --- | --- |
 | `JWT_SECRET` | a fresh 48-byte random value |
-| `CLIENT_URL` | `https://sanjaycoder48.github.io` (plus any other origins) |
+| `CLIENT_URL` | `https://sanjayedev.github.io` (plus any other origins) |
 | `TRUST_PROXY` | `1` — these platforms terminate TLS at a proxy |
 | `GITHUB_TOKEN` | optional, raises the GitHub rate limit |
 | `MONGO_URI` | optional, only for accounts and saved projects |

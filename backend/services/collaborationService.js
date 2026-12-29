@@ -35,8 +35,15 @@ function getOrCreateProjectState(projectId) {
 
 function verifyMemberAccess(projectId, userId) {
   const project = getOrCreateProjectState(projectId);
-  if (!userId) return project;
-  const isMember = project.members.some(m => m.id === userId || m.username.toLowerCase() === String(userId).toLowerCase());
+  if (!userId || typeof userId !== 'string' || !userId.trim()) {
+    const error = new Error('Access denied. A valid userId is required.');
+    error.statusCode = 401;
+    throw error;
+  }
+  const normalized = userId.trim().toLowerCase();
+  const isMember = project.members.some(
+    (m) => m.id === userId || m.username.toLowerCase() === normalized
+  );
   if (!isMember) {
     const error = new Error('Access denied. You are not a member of this project.');
     error.statusCode = 403;

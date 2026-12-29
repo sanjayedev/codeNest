@@ -12,9 +12,13 @@ import { analyzePublicRepository } from "./data/analyzePublicRepository";
 import { TwinSpaceApp } from "./twinspace/TwinSpaceApp";
 import { CollaborationWorkspace } from "./components/collaboration/CollaborationWorkspace";
 import { SingleLinePageGuide } from "./components/guide/SingleLinePageGuide";
+import { DependencyGraphView } from "./components/twin/DependencyGraphView";
+import { SecurityScannerPanel } from "./components/twin/SecurityScannerPanel";
+import { RepoCompareView } from "./components/twin/RepoCompareView";
+import { deriveQualityGates, scoreToGrade } from "./components/twin/twinExports";
 
 const API_URL = import.meta.env.VITE_API_URL || "";
-const tabs = ["Overview", "Intelligence", "Readiness", "Upgrades", "Deploy", "Collaborate"];
+const tabs = ["Overview", "Intelligence", "Readiness", "Upgrades", "Deploy", "Compare", "Collaborate"];
 const discoveryProjects = [
   { id: "ledger-loop", name: "LedgerLoop", owner: "maya-dev", description: "Open-source billing operations with typed workflows and a resilient event ledger.", stack: ["Next.js", "PostgreSQL", "Stripe"], category: "SaaS", score: 91, signal: "Strong architecture" },
   { id: "ship-shape", name: "ShipShape", owner: "build-labs", description: "A deployment observability toolkit that explains failed releases from logs and config.", stack: ["React", "Go", "ClickHouse"], category: "Developer tools", score: 87, signal: "12 verified features" },
@@ -125,22 +129,20 @@ function BrandMark() {
 }
 
 function ImportDialog({ open, onClose, onComplete }) {
-  const [repository, setRepository] = useState("sanjaycoder48/codeNest");
+  const [repository, setRepository] = useState("sanjayedev/codeNest");
   const [job, setJob] = useState(null);
   const [error, setError] = useState("");
   const [showPicker, setShowPicker] = useState(false);
 
   const userRepos = [
-    { name: "codeNest", full_name: "sanjaycoder48/codeNest", desc: "Project Twin Workspace", stars: 142, lang: "JavaScript", updated: "Just now" },
-    { name: "CampusCare", full_name: "sanjaycoder48/CampusCare", desc: "Campus Care AI Management", stars: 89, lang: "TypeScript", updated: "2h ago" },
-    { name: "ShopSphere", full_name: "sanjaycoder48/ShopSphere", desc: "E-Commerce Microservices", stars: 64, lang: "TypeScript", updated: "1d ago" },
+    { name: "codeNest", full_name: "sanjayedev/codeNest", desc: "Project Twin Workspace", stars: 3, lang: "JavaScript", updated: "Just now" },
     { name: "React", full_name: "facebook/react", desc: "UI Library", stars: 220000, lang: "JavaScript", updated: "3h ago" },
     { name: "Next.js", full_name: "vercel/next.js", desc: "React Framework", stars: 118000, lang: "TypeScript", updated: "1h ago" },
     { name: "Express", full_name: "expressjs/express", desc: "Node.js Framework", stars: 63000, lang: "JavaScript", updated: "4d ago" }
   ];
 
   const quickRepos = [
-    { label: "codeNest", repo: "sanjaycoder48/codeNest", desc: "Project Twin (Current)" },
+    { label: "codeNest", repo: "sanjayedev/codeNest", desc: "Project Twin (Current)" },
     { label: "React", repo: "facebook/react", desc: "UI Library" },
     { label: "Next.js", repo: "vercel/next.js", desc: "React Framework" },
     { label: "Express", repo: "expressjs/express", desc: "Node.js Framework" },
@@ -283,6 +285,28 @@ function ImportDialog({ open, onClose, onComplete }) {
               <div><LockKeyhole size={17} /><span>Environment values and secrets are never requested</span></div>
             </div>
             <Button type="submit" className="full-width"><Sparkles size={17} /> Generate Project Twin</Button>
+            <Button
+              type="button"
+              variant="secondary"
+              className="full-width"
+              style={{ marginTop: "8px" }}
+              onClick={async () => {
+                setError("");
+                setJob({ status: "analyzing", progress: 45, stage: "Running live self-audit on CodeNest source tree" });
+                try {
+                  const res = await fetch(`${API_URL}/api/analysis/self-audit`, { method: "POST" });
+                  const payload = await res.json();
+                  if (!res.ok) throw new Error(payload.message || "Self-audit requires the local API server.");
+                  setJob({ status: "complete", progress: 100, stage: "Self-audit ready", twin: payload.twin });
+                  setTimeout(() => { setJob(null); onComplete(payload.twin); }, 350);
+                } catch {
+                  setJob(null);
+                  setError("Live self-audit requires the Express API running locally. Enter any public GitHub repo above instead.");
+                }
+              }}
+            >
+              <ShieldCheck size={16} /> Audit CodeNest (Self-Audit)
+            </Button>
           </form>
         ) : (
           <div className="analysis-progress">
@@ -451,7 +475,7 @@ function OverviewDetail({ twin, setActive, onAI, onCaseStudy }) {
     <div className="metric-strip">{[["Components", twin.summary.components, Box], ["Pages", twin.summary.pages, FileCode2], ["API routes", twin.summary.apiRoutes, Braces], ["Data models", twin.summary.models, Database], ["Dependencies", twin.summary.dependencies, PackageCheck]].map(([label, value, icon]) => <div key={label}>{createElement(icon, { size: 18 })}<span>{label}</span><strong>{value}</strong></div>)}</div>
     <section className="panel ai-command-panel"><header><div><span className="assistant-mark"><Sparkles size={17} /></span><div><p className="eyebrow">AI project actions</p><h2>Work from verified context</h2></div></div><Badge tone="green"><ShieldCheck size={12} /> Evidence grounded</Badge></header><div className="ai-command-grid">{aiActions.map(([type, label, detail, icon]) => <button key={type} onClick={() => onAI(type)}><span>{createElement(icon, { size: 16 })}</span><div><strong>{label}</strong><small>{detail}</small></div><ArrowRight size={14} /></button>)}<button onClick={onCaseStudy}><span><WandSparkles size={16} /></span><div><strong>Draft showcase</strong><small>Turn project context into a case study</small></div><ArrowRight size={14} /></button></div></section>
     <div className="content-grid"><section className="panel architecture-panel"><div className="panel-header"><div><p className="eyebrow">System map</p><h2>Architecture</h2></div><button className="text-button" onClick={() => setActive("Intelligence")}>Explore map <ArrowRight size={14} /></button></div><Architecture twin={twin} onSelect={() => setActive("Intelligence")} /><p className="architecture-summary">The interface communicates with the application service over defined boundaries, which owns persistence and external integrations.</p></section><section className="panel"><div className="panel-header"><div><p className="eyebrow">What it does</p><h2>Detected features</h2></div><Badge>{twin.features.length} verified</Badge></div><div className="feature-list">{twin.features.slice(0, 5).map((feature, index) => <div key={feature}><span>{String(index + 1).padStart(2, "0")}</span><strong>{feature}</strong><Check size={15} /></div>)}</div></section></div>
-    <div className="content-grid lower-grid"><section className="panel"><div className="panel-header"><div><p className="eyebrow">Recent signal</p><h2>Recommendations</h2></div><button className="text-button" onClick={() => setActive("Upgrades")}>View all <ArrowRight size={14} /></button></div>{twin.recommendations.slice(0, 2).map((item) => <button className="recommendation-row" onClick={() => setActive("Upgrades")} key={item.title}><span className="recommendation-icon"><Zap size={16} /></span><span><strong>{item.title}</strong><small>{item.benefit} · {item.migrationRisk} migration risk</small></span><ArrowRight size={15} /></button>)}</section><section className="panel"><div className="panel-header"><div><p className="eyebrow">Latest deployment</p><h2>Preview environment</h2></div><Badge tone="red">Failed</Badge></div><div className="deployment-brief"><div><AlertTriangle size={20} /><span><strong>Build stopped</strong><small>Missing VITE_API_URL</small></span></div><button className="text-button" onClick={() => setActive("Deploy")}>Open Deployment Doctor <ArrowRight size={14} /></button></div></section></div>
+    <div className="content-grid lower-grid"><section className="panel"><div className="panel-header"><div><p className="eyebrow">Recent signal</p><h2>Recommendations</h2></div><button className="text-button" onClick={() => setActive("Upgrades")}>View all <ArrowRight size={14} /></button></div>{twin.recommendations.slice(0, 2).map((item) => <button className="recommendation-row" onClick={() => setActive("Upgrades")} key={item.title}><span className="recommendation-icon"><Zap size={16} /></span><span><strong>{item.title}</strong><small>{item.benefit} · {item.migrationRisk} migration risk</small></span><ArrowRight size={15} /></button>)}</section><section className="panel"><div className="panel-header"><div><p className="eyebrow">Latest deployment</p><h2>Preview environment</h2></div><Badge tone={getDeploymentFinding(twin) ? "red" : "green"}>{getDeploymentFinding(twin) ? "Needs attention" : "Ready"}</Badge></div><div className="deployment-brief"><div>{getDeploymentFinding(twin) ? <AlertTriangle size={20} /> : <CheckCircle2 size={20} />}<span><strong>{getDeploymentFinding(twin) ? "Action required" : "Checks passing"}</strong><small>{getDeploymentFinding(twin)?.problem || "No active deployment blocker verified"}</small></span></div><button className="text-button" onClick={() => setActive("Deploy")}>Open Deployment Doctor <ArrowRight size={14} /></button></div></section></div>
   </div>;
 }
 
@@ -501,13 +525,15 @@ function DataTable({ headers, rows, empty, nested = false }) {
   return nested ? content : <section className="panel table-panel">{content}</section>;
 }
 
-function Intelligence({ twin, onAI }) {
+function Intelligence({ twin, onAI, notify }) {
   const [selected, setSelected] = useState("Architecture");
   const [inspectedNode, setInspectedNode] = useState(null);
-  const groups = ["Architecture", "Routes & APIs", "Components", "Configuration", "Evidence"];
+  const groups = ["Architecture", "Dependency Graph", "Security & SARIF", "Routes & APIs", "Components", "Configuration", "Evidence"];
   const nodeEvidence = inspectedNode?.type === "service" ? twin.apiRoutes.map((route) => route.file) : inspectedNode?.type === "data" ? twin.models : [...twin.pages, ...twin.components];
   return <div className="page-stack"><PageTitle eyebrow="Repository intelligence" title="A working map of the project" description={`Grounded in ${twin.evidence.length} high-signal files and ${twin.summary.files} repository entries.`} action={<Button variant="secondary" onClick={() => onAI("architecture")}><Sparkles size={16} /> Explain with AI</Button>} /><div className="subnav">{groups.map((item) => <button key={item} className={selected === item ? "active" : ""} onClick={() => setSelected(item)}>{item}</button>)}</div>
     {selected === "Architecture" && <section className="panel intelligence-map"><div className="panel-header"><div><h2>Architecture graph</h2><p>Important runtime layers and verified relationships.</p></div><Badge tone="green"><CircleDot size={12} /> Live context</Badge></div><Architecture twin={twin} detailed onSelect={setInspectedNode} /><div className="insight-callout"><Sparkles size={18} /><div><strong>Architecture summary</strong><p>{twin.frameworks.join(" and ")} form the primary application path. Modules are linked from repository paths and dependency manifests.</p></div></div></section>}
+    {selected === "Dependency Graph" && <DependencyGraphView twin={twin} />}
+    {selected === "Security & SARIF" && <SecurityScannerPanel twin={twin} notify={notify} />}
     {selected === "Routes & APIs" && <DataTable headers={["Method", "Route", "Evidence"]} rows={twin.apiRoutes.map((route) => [<Badge key="method" tone={route.method === "GET" ? "green" : "violet"}>{route.method}</Badge>, route.path, route.file])} empty="No explicit API route declarations were verified." />}
     {selected === "Components" && <DataTable headers={["Component", "Type", "Evidence"]} rows={twin.components.map((file) => [file.split(/[\\/]/).pop(), "Interface component", file])} empty="No standalone interface components were verified." />}
     {selected === "Configuration" && <DataTable headers={["Variable", "Sensitivity", "Referenced in"]} rows={twin.environment.map((item) => [item.name, item.sensitive ? <Badge tone="amber">Protected</Badge> : <Badge>Public config</Badge>, item.file])} empty="No environment variable references were found in the selected evidence files." />}
@@ -521,10 +547,22 @@ function Finding({ finding }) {
   return <article className="finding panel"><button className="finding-main" onClick={() => setExpanded(!expanded)}><span className={`severity-dot severity-${finding.severity}`} /><div><div className="finding-meta"><Badge tone={finding.severity === "high" || finding.severity === "critical" ? "red" : finding.severity === "medium" ? "amber" : "neutral"}>{finding.severity}</Badge><span>{finding.area}</span><span>{finding.confidence}% confidence</span></div><h3>{finding.problem}</h3><code>{finding.file}</code></div><ChevronDown size={18} className={expanded ? "rotate" : ""} /></button>{expanded && <div className="finding-details"><div><span>Why it matters</span><p>{finding.why}</p></div><div><span>Recommended solution</span><p>{finding.solution}</p></div><div><span>Risk</span><p>{finding.risk}</p></div></div>}</article>;
 }
 
-function Readiness({ twin, onAI }) {
+function Readiness({ twin, onAI, notify }) {
   const [filter, setFilter] = useState("All");
   const findings = twin.readiness.findings.filter((item) => filter === "All" || item.severity === filter);
-  return <div className="page-stack"><PageTitle eyebrow="Production analysis" title="Launch Readiness" description="A weighted score derived from repository checks, not an AI estimate." action={<div className="ai-page-actions"><Button variant="secondary" onClick={() => onAI("readiness")}><Sparkles size={16} /> Generate fix plan</Button><ScoreRing score={twin.readiness.score} small /></div>} /><div className="readiness-layout"><aside className="score-breakdown panel"><h3>Quality gates</h3>{[["Build & config", 82], ["Security", 74], ["Code quality", 81], ["Documentation", 68], ["Deployment", 76]].map(([label, value]) => <div className="quality-row" key={label}><div><span>{label}</span><strong>{value}</strong></div><div><span style={{ width: `${value}%` }} /></div></div>)}<div className="score-note"><ShieldCheck size={17} /><p>Every finding includes its evidence location and confidence.</p></div></aside><section className="findings-section"><div className="filter-row">{["All", "critical", "high", "medium", "low"].map((item) => <button key={item} className={filter === item ? "active" : ""} onClick={() => setFilter(item)}>{item === "All" ? `All (${twin.readiness.findings.length})` : item}</button>)}</div>{findings.map((finding) => <Finding key={finding.id} finding={finding} />)}{!findings.length && <div className="panel empty-state"><CheckCircle2 size={24} /><strong>No findings at this severity</strong><p>The verified checks in this category passed.</p></div>}</section></div></div>;
+  const qualityGates = deriveQualityGates(twin);
+  const grade = twin.readiness.grade || scoreToGrade(twin.readiness.score);
+  const copyBadge = async () => {
+    const repo = twin.project.fullName || twin.project.name;
+    const snippet = `![Project Twin Score](https://img.shields.io/badge/Project%20Twin-${twin.readiness.score}%2F100%20(${encodeURIComponent(grade)})-${twin.readiness.score >= 85 ? "1f883d" : twin.readiness.score >= 70 ? "9a6700" : "cf222e"})`;
+    try {
+      await navigator.clipboard.writeText(snippet);
+      notify?.(`README badge copied for ${repo}`);
+    } catch {
+      notify?.(`Readiness badge: ${twin.readiness.score}/100 (${grade})`);
+    }
+  };
+  return <div className="page-stack"><PageTitle eyebrow={`Production analysis · Grade ${grade}`} title="Launch Readiness" description="A weighted score derived from deterministic repository checks, security signals, and module coupling." action={<div className="ai-page-actions"><Button variant="ghost" onClick={copyBadge}><Link size={15} /> Copy badge</Button><Button variant="secondary" onClick={() => onAI("readiness")}><Sparkles size={16} /> Generate fix plan</Button><ScoreRing score={twin.readiness.score} small /></div>} /><div className="readiness-layout"><aside className="score-breakdown panel"><h3>Quality gates · {grade}</h3>{qualityGates.map((gate) => <div className="quality-row" key={gate.id}><div><span>{gate.label}</span><strong>{gate.score}</strong></div><div><span style={{ width: `${gate.score}%` }} /></div></div>)}<div className="score-note"><ShieldCheck size={17} /><p>Every gate is computed directly from repository evidence, security scan rules, and dependency graph cycles.</p></div></aside><section className="findings-section"><div className="filter-row">{["All", "critical", "high", "medium", "low"].map((item) => <button key={item} className={filter === item ? "active" : ""} onClick={() => setFilter(item)}>{item === "All" ? `All (${twin.readiness.findings.length})` : item}</button>)}</div>{findings.map((finding) => <Finding key={finding.id} finding={finding} />)}{!findings.length && <div className="panel empty-state"><CheckCircle2 size={24} /><strong>No findings at this severity</strong><p>The verified checks in this category passed.</p></div>}</section></div></div>;
 }
 
 function Upgrades({ twin, notify, requestConfirm }) {
@@ -980,6 +1018,6 @@ export default function App() {
     window.addEventListener("keydown", handleKeyboard);
     return () => window.removeEventListener("keydown", handleKeyboard);
   }, []);
-  const pages = { Overview: <Overview twin={twin} setActive={changeView} onAI={openAI} opened={overviewOpen} onOpen={openProject} onBack={() => setOverviewOpen(false)} view={projectView} setView={setProjectView} requestConfirm={requestConfirm} notify={notify} onAsk={() => setAskOpen(true)} />, Discover: <Discover twin={twin} setActive={changeView} />, Activity: <ActivityView twin={twin} setActive={changeView} notify={notify} />, Intelligence: <Intelligence twin={twin} onAI={openAI} />, Readiness: <Readiness twin={twin} onAI={openAI} />, Upgrades: <Upgrades twin={twin} notify={notify} requestConfirm={requestConfirm} />, Deploy: <Deploy twin={twin} requestConfirm={requestConfirm} notify={notify} onAI={openAI} />, Collaborate: <CollaborationWorkspace twin={twin} /> };
+  const pages = { Overview: <Overview twin={twin} setActive={changeView} onAI={openAI} opened={overviewOpen} onOpen={openProject} onBack={() => setOverviewOpen(false)} view={projectView} setView={setProjectView} requestConfirm={requestConfirm} notify={notify} onAsk={() => setAskOpen(true)} />, Discover: <Discover twin={twin} setActive={changeView} />, Activity: <ActivityView twin={twin} setActive={changeView} notify={notify} />, Intelligence: <Intelligence twin={twin} onAI={openAI} notify={notify} />, Readiness: <Readiness twin={twin} onAI={openAI} notify={notify} />, Upgrades: <Upgrades twin={twin} notify={notify} requestConfirm={requestConfirm} />, Deploy: <Deploy twin={twin} requestConfirm={requestConfirm} notify={notify} onAI={openAI} />, Compare: <RepoCompareView projects={showcaseProjects} currentTwin={twin} />, Collaborate: <CollaborationWorkspace twin={twin} /> };
   return <div className="app-shell"><Sidebar active={active} onChange={changeView} onImport={() => setImportOpen(true)} onSettings={() => setSettingsOpen(true)} mobileOpen={mobileOpen} setMobileOpen={setMobileOpen} unreadActivity={unreadActivity} /><div className="workspace"><Topbar twin={twin} onSelectTwin={openProject} onImport={() => setImportOpen(true)} onMobileMenu={() => setMobileOpen(true)} onSearch={() => setSearchOpen(true)} theme={theme} onToggleTheme={() => setTheme((value) => value === "dark" ? "light" : "dark")} onChange={changeView} /><main className={`main-content ${active === "TwinSpace" ? "main-content-full" : ""}`}><SingleLinePageGuide tab={active} />{pages[active]}</main></div><AskTwin key={twin.id} twin={twin} open={askOpen} setOpen={setAskOpen} />{searchOpen ? <SearchDialog twin={twin} open onClose={() => setSearchOpen(false)} onSelect={changeView} /> : null}<AIInsightDialog insight={aiInsight} onClose={() => setAIInsight(null)} onNavigate={changeView} onAsk={() => setAskOpen(true)} /><SettingsDialog open={settingsOpen} onClose={() => setSettingsOpen(false)} theme={theme} onTheme={setTheme} notify={notify} /><ImportDialog open={importOpen} onClose={() => setImportOpen(false)} onComplete={completeImport} /><ConfirmDialog state={confirm} onClose={() => setConfirm(null)} onConfirm={() => { confirm.actionHandler(); setConfirm(null); }} /><Toast message={toast} />{mobileOpen && <div className="sidebar-scrim" onClick={() => setMobileOpen(false)} />}</div>;
 }

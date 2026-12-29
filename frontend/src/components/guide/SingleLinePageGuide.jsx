@@ -7,6 +7,7 @@ const guideTexts = {
   Readiness: "Review 10 weighted launch readiness criteria (lockfiles, CI workflows, environment docs, and secret guards).",
   Upgrades: "Review AI-recommended security upgrades and architectural refactorings derived from repository evidence.",
   Deploy: "Track preview build releases and use Deployment Doctor to diagnose missing environment variables from error logs.",
+  Compare: "Compare two Project Twins side by side across readiness score, security posture, cycles, dependencies, and stack overlap.",
   Collaborate: "Manage team tasks on the Kanban board, review AI change summaries, discuss with @mentions, and approve releases."
 };
 

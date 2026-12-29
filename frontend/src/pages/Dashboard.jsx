@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react";
 import { LogOut, Plus, Settings, Folder, Layout, Database } from "lucide-react";
-import axios from "axios";
 import { useNavigate } from "react-router-dom";
+import api from "../lib/api";
 
 const Dashboard = () => {
     const [projects, setProjects] = useState([]);
@@ -13,10 +13,8 @@ const Dashboard = () => {
             if (!token) return navigate("/login");
 
             try {
-                const res = await axios.get("http://localhost:5000/api/projects", {
-                    headers: { Authorization: `Bearer ${token}` }
-                });
-                setProjects(res.data);
+                const res = await api.get("/api/projects");
+                setProjects(Array.isArray(res.data?.projects) ? res.data.projects : []);
             } catch (err) {
                 console.error(err);
             }

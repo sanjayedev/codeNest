@@ -346,7 +346,7 @@ export function ConnectDeveloperModal({ open, onClose, onDeveloperConnected }) {
   if (!open) return null;
 
   const quickChips = [
-    { label: 'sanjaycoder48', username: 'sanjaycoder48' },
+    { label: 'sanjayedev', username: 'sanjayedev' },
     { label: 'octocat', username: 'octocat' },
     { label: 'torvalds', username: 'torvalds' },
     { label: 'gaearon', username: 'gaearon' }

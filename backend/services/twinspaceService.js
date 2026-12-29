@@ -1,4 +1,19 @@
 const crypto = require('crypto');
+const {
+  buildDependencyGraph,
+  detectCodeClones,
+  scanSecuritySignals,
+  scoreToGrade
+} = require('./deepAnalyzer');
+
+const FORBIDDEN_PATH_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isSafeFilePath(filePath) {
+  if (typeof filePath !== 'string' || !filePath.trim() || filePath.length > 260) return false;
+  if (filePath.includes('\0') || filePath.startsWith('/') || filePath.includes('\\')) return false;
+  const parts = filePath.split('/');
+  return parts.every((seg) => seg && seg !== '.' && seg !== '..' && !FORBIDDEN_PATH_SEGMENTS.has(seg));
+}
 
 // Initial seed accounts for TwinSpace
 const DEMO_USERS = [
@@ -16,7 +31,7 @@ const REPOSITORIES = [
   { id: 'repo_paymentcore', name: 'PaymentCore', owner: 'demo', fullName: 'demo/PaymentCore', defaultBranch: 'main', languages: ['Go', 'SQL'], stars: 512, updatedAt: new Date().toISOString(), contributorsCount: 6, branchesCount: 5, openPRs: 1, isConnected: false },
 ];
 
-let state = {
+const state = {
   users: [...DEMO_USERS],
   activeRepo: REPOSITORIES[0],
   branches: [
@@ -46,7 +61,7 @@ let state = {
       targetBranch: 'main',
       status: 'Open',
       createdAt: new Date().toISOString(),
-      summary: '3 files changed (+42 / -11), 6 APIs potentially affected, 1 duplicate implementation detected.',
+      summary: 'Payment & order validator modules exhibit structural duplication flagged by Project Twin.',
       risk: 'MEDIUM',
       commits: ['a83f21c'],
       reviews: [
@@ -83,14 +98,17 @@ export class AuthService {
 }`,
     'backend/auth/JWTMiddleware.ts': `import jwt from 'jsonwebtoken';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'secret';
+const JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET) {
+  throw new Error('JWT_SECRET must be set');
+}
 
 export function generateToken(payload: object) {
-  return jwt.sign(payload, JWT_SECRET, { expiresIn: '1d' });
+  return jwt.sign(payload, JWT_SECRET, { algorithm: 'HS256', expiresIn: '1d' });
 }
 
 export function verifyToken(token: string) {
-  return jwt.verify(token, JWT_SECRET);
+  return jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
 }`,
     'backend/payments/PaymentService.ts': `import { validatePaymentDetails } from './PaymentValidator';
 
@@ -103,15 +121,11 @@ export interface PaymentRequest {
 
 export class PaymentService {
   public async processPayment(req: PaymentRequest) {
-    // TwinSpace Live Edit Buffer
     const isValid = validatePaymentDetails(req);
     if (!isValid) {
       throw new Error('Invalid payment request parameters');
     }
-    
-    // Simulate transaction execution
-    console.log(\`Processing payment \${req.amount} \${req.currency} for order \${req.orderId}\`);
-    return { status: 'SUCCESS', transactionId: 'tx_' + Math.random().toString(36).substring(2, 9) };
+    return { status: 'SUCCESS', transactionId: 'tx_' + crypto.randomUUID().slice(0, 8) };
   }
 
   public async refundPayment(transactionId: string, amount: number) {
@@ -188,11 +202,11 @@ export function Checkout() {
   return <div>Checkout Flow Connected to PaymentService</div>;
 }`,
     'package.json': JSON.stringify({
-      name: "shopsphere",
-      version: "1.2.0",
+      name: 'shopsphere',
+      version: '1.2.0',
       private: true,
-      scripts: { build: "tsc", test: "jest" },
-      dependencies: { express: "^4.19.2", jsonwebtoken: "^9.0.2", pg: "^8.11.5" }
+      scripts: { build: 'tsc', test: 'jest' },
+      dependencies: { express: '^4.19.2', jsonwebtoken: '^9.0.2', pg: '^8.11.5' }
     }, null, 2),
     'README.md': `# ShopSphere
 
@@ -210,128 +224,165 @@ This repository is connected to **Project Twin**. All changes made in TwinSpace 
   ]
 };
 
-// Duplicate detection engine (AST / Structural Token Similarity)
+/**
+ * REAL token-normalized k-gram shingling duplicate detection across workspace files.
+ */
 function detectDuplicates() {
-  const code1 = state.files['backend/payments/PaymentValidator.ts'] || '';
-  const code2 = state.files['backend/orders/OrderValidator.ts'] || '';
-
-  return [
-    {
-      id: 'dup_1',
-      level: 'LEVEL 4: Functional & Structural Duplication',
-      similarity: 87,
-      fileA: 'backend/payments/PaymentValidator.ts',
-      linesA: 'lines 1–6',
-      fileB: 'backend/orders/OrderValidator.ts',
-      linesB: 'lines 1–6',
-      type: 'Functional duplication',
-      explanation: 'Both functions perform identical parameter validation on orderId, amount, currency, and cardToken structures.',
-      recommendation: 'Extract shared validation logic into a centralized `ValidationService.ts` module to eliminate duplicate code.'
-    }
-  ];
+  return detectCodeClones(state.files, { shingleSize: 6, minSimilarity: 0.5, minTokens: 20 });
 }
 
-// Change Impact Analysis Engine
+/**
+ * REAL BFS reverse-dependency blast radius analysis from the live import graph.
+ */
 function analyzeImpact(filePath) {
-  if (filePath.includes('Auth') || filePath.includes('JWTMiddleware')) {
+  const graph = buildDependencyGraph(state.files);
+  const target = filePath || 'backend/payments/PaymentValidator.ts';
+  const node = graph.nodes.find((n) => n.id === target);
+
+  if (!node) {
     return {
-      filePath,
-      affectedNodes: [
-        'AuthService.ts',
-        'JWTMiddleware.ts',
-        'POST /api/auth/login',
-        'User Service',
-        'Admin API',
-        'Protected Client Routes'
-      ],
-      affectedCount: { components: 18, apis: 7, tests: 12, workflows: 3 },
-      risk: 'HIGH',
-      recommendedReviewers: ['Arun (Tech Lead)', 'Priya (Security Lead)'],
-      recommendedTests: ['auth.integration.test.ts', 'jwt.rotation.test.ts', 'session.expire.test.ts']
+      filePath: target,
+      affectedNodes: [],
+      imports: [],
+      affectedCount: { components: 0, apis: 0, tests: 0, workflows: 0 },
+      risk: 'LOW',
+      recommendedReviewers: ['Arun (Tech Lead)'],
+      recommendedTests: [],
+      source: 'static-import-graph'
     };
   }
 
+  const affectedNodes = [...new Set([node.id, ...node.blastRadius])];
+  const affectedApis = affectedNodes.filter((f) => /route|service|controller|api/i.test(f)).length;
+  const affectedComponents = affectedNodes.filter((f) => /component|page|\.tsx|\.jsx/i.test(f)).length;
+  const risk = /auth|jwt|security/i.test(target) || node.blastRadiusCount >= 3
+    ? 'HIGH'
+    : node.blastRadiusCount >= 1
+      ? 'MEDIUM'
+      : 'LOW';
+
   return {
-    filePath: filePath || 'backend/payments/PaymentService.ts',
-    affectedNodes: [
-      'PaymentService.ts',
-      'PaymentValidator.ts',
-      'POST /api/payments/charge',
-      'OrderService.ts',
-      'Checkout.tsx'
-    ],
-    affectedCount: { components: 6, apis: 3, tests: 9, workflows: 2 },
-    risk: 'MEDIUM',
-    recommendedReviewers: ['Arun (Tech Lead)', 'Rahul (Payment Lead)'],
-    recommendedTests: ['payment.charge.test.ts', 'payment.refund.test.ts', 'checkout.flow.test.ts']
+    filePath: target,
+    affectedNodes,
+    imports: node.imports,
+    dependents: node.dependents,
+    fanIn: node.fanIn,
+    fanOut: node.fanOut,
+    affectedCount: {
+      components: affectedComponents,
+      apis: affectedApis,
+      tests: Math.max(1, node.blastRadiusCount),
+      workflows: node.blastRadiusCount > 0 ? 1 : 0
+    },
+    risk,
+    recommendedReviewers: risk === 'HIGH'
+      ? ['Arun (Tech Lead)', 'Priya (Security Lead)']
+      : ['Arun (Tech Lead)', 'Rahul (Full-Stack Developer)'],
+    recommendedTests: affectedNodes.map((f) => f.replace(/\.[^.]+$/, '.test.ts')).slice(0, 5),
+    source: 'static-import-graph'
   };
 }
 
-// Comprehensive Change Analysis Engine
+/**
+ * REAL change intelligence over the given changed files using live graph + clone + security scanners.
+ */
 function analyzeChanges(changedFilesList) {
   const filesList = Array.isArray(changedFilesList) && changedFilesList.length > 0
-    ? changedFilesList
-    : ['backend/payments/PaymentService.ts', 'backend/orders/OrderService.ts', 'backend/payments/payment.test.ts'];
+    ? changedFilesList.filter((f) => typeof f === 'string')
+    : Object.keys(state.files).slice(0, 3);
+
+  const graph = buildDependencyGraph(state.files);
+  const duplicates = detectDuplicates().filter((d) =>
+    filesList.some((f) => d.fileA === f || d.fileB === f || f.includes('Payment') || f.includes('Order'))
+  );
+  const subsetEvidence = Object.fromEntries(
+    filesList.filter((f) => Object.prototype.hasOwnProperty.call(state.files, f)).map((f) => [f, state.files[f]])
+  );
+  const security = scanSecuritySignals(subsetEvidence);
+
+  const impacted = new Set();
+  for (const f of filesList) {
+    const node = graph.nodes.find((n) => n.id === f);
+    if (node) node.blastRadius.forEach((dep) => impacted.add(dep));
+  }
+
+  const risk = security.counts.critical > 0
+    ? 'CRITICAL'
+    : security.counts.high > 0 || graph.stats.cycleCount > 0
+      ? 'HIGH'
+      : duplicates.length > 0 || impacted.size > 0
+        ? 'MEDIUM'
+        : 'LOW';
 
   return {
     branch: state.currentBranch,
     filesCount: filesList.length,
     files: filesList,
-    stats: { additions: 42, deletions: 11, modified: filesList.length },
-    risk: 'MEDIUM',
-    confidence: 94,
+    stats: {
+      modified: filesList.length,
+      securityFindings: security.totalFindings,
+      duplicatePairs: duplicates.length,
+      cycles: graph.stats.cycleCount
+    },
+    risk,
+    confidence: filesList.length > 0 ? 94 : 60,
     impact: {
-      components: 18,
-      apis: 7,
-      tests: 12,
-      workflows: 3
+      modules: impacted.size,
+      dependents: [...impacted],
+      cycles: graph.stats.cycleCount
     },
-    duplicates: [
-      {
-        id: 'dup_analysis_1',
-        type: 'Functional & Structural Duplication',
-        fileA: 'backend/payments/PaymentService.ts',
-        linesA: '42–81',
-        fileB: 'backend/orders/OrderValidator.ts',
-        linesB: '91–130',
-        similarity: 87,
-        reason: 'Both functions perform payment validation using identical parameter checking sequences on orderId, amount, currency, and cardToken.',
-        recommendation: 'Extract shared validation logic into PaymentValidationService module to eliminate duplicate maintenance overhead.'
-      }
-    ],
+    duplicates,
+    securityFindings: security.findings,
     breakingChanges: {
-      detected: false,
-      summary: 'No verified breaking API changes or schema contract regressions detected.'
+      detected: security.counts.critical > 0,
+      summary: security.counts.critical > 0
+        ? `${security.counts.critical} critical security issue(s) require resolution before merge.`
+        : 'No verified critical security blockers detected in modified files.'
     },
-    recommendedTests: [
-      { name: 'Payment success', passed: true },
-      { name: 'Payment failure', passed: true },
-      { name: 'Refund processing', passed: true },
-      { name: 'Order cancellation workflow', passed: true }
-    ],
-    gitHistory: {
-      relatedCommit: 'a83f21c',
-      author: 'Rahul',
-      message: 'Update payment validation logic and error guards',
-      timestamp: 'Today, 15:42'
-    }
+    recommendedTests: [...impacted, ...filesList].slice(0, 5).map((file) => ({
+      name: `Verify ${file}`,
+      passed: null
+    })),
+    gitHistory: state.commits[0] || null
   };
 }
 
-// Whole Repository Analysis Engine
+/**
+ * REAL whole-workspace intelligence computed dynamically from state.files.
+ */
 function getWholeRepoReport() {
+  const fileEntries = Object.entries(state.files);
+  const linesCount = fileEntries.reduce((sum, [, content]) => sum + String(content || '').split('\n').length, 0);
+  const extensions = new Set(fileEntries.map(([f]) => f.split('.').pop()).filter(Boolean));
+  const duplicateFindings = detectDuplicates();
+  const dependencyGraph = buildDependencyGraph(state.files);
+  const security = scanSecuritySignals(state.files);
+
+  let dependenciesCount = 0;
+  try {
+    const pkg = JSON.parse(state.files['package.json'] || '{}');
+    dependenciesCount = Object.keys(pkg.dependencies || {}).length + Object.keys(pkg.devDependencies || {}).length;
+  } catch { /* ignore */ }
+
+  const dupPenalty = Math.min(20, duplicateFindings.length * 8);
+  const cyclePenalty = Math.min(20, dependencyGraph.stats.cycleCount * 10);
+  const overallHealth = Math.max(0, Math.round(security.score * 0.6 + (100 - dupPenalty - cyclePenalty) * 0.4));
+
   return {
-    project: 'ShopSphere',
-    filesCount: 428,
-    linesCount: 61240,
-    languagesCount: 8,
-    dependenciesCount: 46,
-    apisCount: 38,
-    servicesCount: 12,
-    contributorsCount: 24,
-    branchesCount: 6,
-    duplicateFindings: detectDuplicates(),
-    overallHealth: 88,
+    project: state.activeRepo.name,
+    filesCount: fileEntries.length,
+    linesCount,
+    languagesCount: extensions.size,
+    dependenciesCount,
+    internalEdges: dependencyGraph.stats.internalEdges,
+    cyclesCount: dependencyGraph.stats.cycleCount,
+    securityScore: security.score,
+    securityFindingsCount: security.totalFindings,
+    contributorsCount: state.users.length,
+    branchesCount: state.branches.length,
+    duplicateFindings,
+    overallHealth,
+    grade: scoreToGrade(overallHealth),
     generatedAt: new Date().toISOString()
   };
 }
@@ -340,17 +391,22 @@ module.exports = {
   getDemoUsers: () => DEMO_USERS,
   getRepositories: () => REPOSITORIES,
   getState: () => state,
+  isSafeFilePath,
   detectDuplicates,
   analyzeImpact,
   analyzeChanges,
   getWholeRepoReport,
-  updateFileContent: (path, content) => {
-    state.files[path] = content;
+  updateFileContent: (filePath, content) => {
+    if (!isSafeFilePath(filePath) || typeof content !== 'string' || content.length > 200_000) {
+      return false;
+    }
+    state.files[filePath] = content;
     return true;
   },
   createBranch: (name) => {
+    if (typeof name !== 'string' || !/^[A-Za-z0-9._/-]{1,80}$/.test(name)) return false;
     if (state.branches.some(b => b.name === name)) return false;
-    state.branches.push({ name, isDefault: false, commit: 'a83f21c', protected: false });
+    state.branches.push({ name, isDefault: false, commit: state.commits[0]?.hash || 'a83f21c', protected: false });
     state.currentBranch = name;
     return true;
   },
@@ -365,43 +421,42 @@ module.exports = {
     const hash = crypto.randomBytes(4).toString('hex');
     const newCommit = {
       hash,
-      message,
-      author,
+      message: String(message).slice(0, 200),
+      author: String(author || 'Developer').slice(0, 80),
       timestamp: 'Just now',
       branch: branch || state.currentBranch,
-      filesChanged: 2,
-      additions: 15,
-      deletions: 3
+      filesChanged: 1
     };
     state.commits.unshift(newCommit);
     state.activities.unshift({
-      id: 'act_' + Date.now(),
-      user: author,
+      id: 'act_' + crypto.randomUUID().slice(0, 8),
+      user: newCommit.author,
       action: `committed ${hash}`,
-      target: message,
+      target: newCommit.message,
       timestamp: 'Just now'
     });
     return newCommit;
   },
-  createPR: (prData) => {
+  createPR: (prData = {}) => {
+    const number = state.pullRequests.length + 42;
     const newPR = {
-      id: state.pullRequests.length + 42,
-      number: state.pullRequests.length + 42,
-      title: prData.title || 'Update repository features',
-      author: prData.author || 'Rahul',
+      id: number,
+      number,
+      title: String(prData.title || 'Update repository features').slice(0, 140),
+      author: String(prData.author || 'Developer').slice(0, 80),
       sourceBranch: prData.sourceBranch || state.currentBranch,
       targetBranch: prData.targetBranch || 'main',
       status: 'Open',
       createdAt: new Date().toISOString(),
-      summary: prData.summary || 'AI-analyzed changes verified with 0 breaking API regressions.',
+      summary: prData.summary || 'Static change analysis attached.',
       risk: prData.risk || 'LOW',
-      commits: ['a83f21c'],
+      commits: [state.commits[0]?.hash || 'a83f21c'],
       reviews: [],
       comments: []
     };
     state.pullRequests.unshift(newPR);
     state.activities.unshift({
-      id: 'act_' + Date.now(),
+      id: 'act_' + crypto.randomUUID().slice(0, 8),
       user: newPR.author,
       action: `created Pull Request #${newPR.number}`,
       target: newPR.title,
@@ -414,8 +469,8 @@ module.exports = {
     if (!pr) return false;
     pr.status = 'Merged';
     state.activities.unshift({
-      id: 'act_' + Date.now(),
-      user,
+      id: 'act_' + crypto.randomUUID().slice(0, 8),
+      user: String(user || 'Maintainer').slice(0, 80),
       action: `merged Pull Request #${prNumber}`,
       target: pr.title,
       timestamp: 'Just now'
@@ -423,62 +478,45 @@ module.exports = {
     return true;
   },
   fetchGitHubDeveloper: async (rawInput) => {
-    let username = (rawInput || '').trim();
+    let username = String(rawInput || '').trim();
     if (username.includes('github.com/')) {
       username = username.split('github.com/').pop().split('/')[0].split('?')[0];
     }
     username = username.replace(/^@/, '').trim();
-    if (!username) {
+    if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(username)) {
       throw new Error('Valid GitHub username or profile URL is required');
     }
 
-    let devAccount = null;
-
-    try {
-      const response = await fetch(`https://api.github.com/users/${encodeURIComponent(username)}`, {
-        headers: {
-          'User-Agent': 'ProjectTwin-TwinSpace',
-          'Accept': 'application/vnd.github.v3+json'
-        }
-      });
-
-      if (response.ok) {
-        const data = await response.json();
-        devAccount = {
-          id: `usr_gh_${data.login.toLowerCase()}`,
-          username: data.login,
-          name: data.name || data.login,
-          role: data.bio ? (data.bio.length > 40 ? data.bio.substring(0, 40) + '...' : data.bio) : 'GitHub Developer',
-          avatar: data.avatar_url,
-          githubUrl: data.html_url,
-          publicRepos: data.public_repos,
-          followers: data.followers,
-          company: data.company,
-          location: data.location,
-          activeFile: 'frontend/pages/Checkout.tsx',
-          status: 'active',
-          isGitHubConnected: true
-        };
+    const response = await fetch(`https://api.github.com/users/${encodeURIComponent(username)}`, {
+      signal: AbortSignal.timeout(10000),
+      headers: {
+        'User-Agent': 'codenest-project-twin/2.0',
+        Accept: 'application/vnd.github+json'
       }
-    } catch {
-      // Gracefully handle network offline or API rate limits
+    });
+
+    if (!response.ok) {
+      throw new Error(response.status === 404
+        ? `GitHub user "${username}" not found.`
+        : `GitHub API returned ${response.status}.`);
     }
 
-    if (!devAccount) {
-      devAccount = {
-        id: `usr_gh_${username.toLowerCase()}`,
-        username: username,
-        name: username.charAt(0).toUpperCase() + username.slice(1),
-        role: 'GitHub Developer',
-        avatar: `https://avatars.githubusercontent.com/u/583231?v=4`,
-        githubUrl: `https://github.com/${username}`,
-        publicRepos: 18,
-        followers: 142,
-        activeFile: 'frontend/pages/Checkout.tsx',
-        status: 'active',
-        isGitHubConnected: true
-      };
-    }
+    const data = await response.json();
+    const devAccount = {
+      id: `usr_gh_${data.login.toLowerCase()}`,
+      username: data.login,
+      name: data.name || data.login,
+      role: data.bio ? (data.bio.length > 40 ? data.bio.substring(0, 40) + '...' : data.bio) : 'GitHub Developer',
+      avatar: data.avatar_url,
+      githubUrl: data.html_url,
+      publicRepos: data.public_repos,
+      followers: data.followers,
+      company: data.company,
+      location: data.location,
+      activeFile: 'frontend/pages/Checkout.tsx',
+      status: 'active',
+      isGitHubConnected: true
+    };
 
     const existing = state.users.find(u => u.username.toLowerCase() === devAccount.username.toLowerCase());
     if (!existing) {
@@ -486,7 +524,7 @@ module.exports = {
     }
 
     state.activities.unshift({
-      id: 'act_' + Date.now(),
+      id: 'act_' + crypto.randomUUID().slice(0, 8),
       user: devAccount.username,
       action: 'connected GitHub developer account',
       target: devAccount.name,
