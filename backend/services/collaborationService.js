@@ -5,14 +5,21 @@ const projectsStore = new Map();
 
 function getOrCreateProjectState(projectId) {
   if (!projectsStore.has(projectId)) {
+    const isDefaultDemo = projectId === 'ShopSphere';
+    const members = [
+      { id: 'usr_vikash', username: 'Vikash', name: 'Vikash L', role: 'Owner', avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=100&h=100&fit=crop&crop=faces', status: 'active' }
+    ];
+    if (isDefaultDemo) {
+      members.push(
+        { id: 'usr_priya', username: 'Priya', name: 'Priya Sharma', role: 'Developer', avatar: 'https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=100&h=100&fit=crop&crop=faces', status: 'active' },
+        { id: 'usr_rahul', username: 'Rahul', name: 'Rahul Verma', role: 'Developer', avatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=100&h=100&fit=crop&crop=faces', status: 'active' }
+      );
+    }
+
     projectsStore.set(projectId, {
       id: projectId,
       ownerId: 'usr_vikash',
-      members: [
-        { id: 'usr_vikash', username: 'Vikash', name: 'Vikash L', role: 'Owner', avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=100&h=100&fit=crop&crop=faces', status: 'active' },
-        { id: 'usr_priya', username: 'Priya', name: 'Priya Sharma', role: 'Developer', avatar: 'https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=100&h=100&fit=crop&crop=faces', status: 'active' },
-        { id: 'usr_rahul', username: 'Rahul', name: 'Rahul Verma', role: 'Developer', avatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=100&h=100&fit=crop&crop=faces', status: 'active' }
-      ],
+      members,
       invites: [],
       tasks: [
         { id: 'TASK-42', title: 'Add payment validation & duplicate code cleanup', assignedTo: 'Rahul', status: 'In Progress', priority: 'High', createdAt: new Date().toISOString() },
